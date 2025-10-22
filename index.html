@@ -1,0 +1,948 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>デュエル・マスターズ シミュレーター</title>
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, collection } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // These will be provided by the environment. Use different local names to avoid redeclaration.
+        const envFirebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : { apiKey: "YOUR_API_KEY", authDomain: "YOUR_AUTH_DOMAIN", projectId: "YOUR_PROJECT_ID" };
+        const envInitialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        const envAppId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+        window.firebaseServices = {
+            initializeApp, getAuth, signInAnonymously, signInWithCustomToken,
+            getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, collection,
+            // expose under the canonical names for consumers
+            firebaseConfig: envFirebaseConfig,
+            initialAuthToken: envInitialAuthToken,
+            appId: envAppId
+        };
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            user-select: none;
+            overflow: hidden;
+            background-color: #334155;
+            color: white;
+        }
+        /* --- Screens --- */
+        #start-screen {
+            display: flex;
+            flex-direction: column;
+            justify-content: center;
+            align-items: center;
+            height: 100vh;
+            gap: 20px;
+        }
+        .start-button {
+            background-color: #1e3a8a; padding: 15px 30px; font-size: 1.5rem; border-radius: 10px; cursor: pointer; transition: background-color 0.3s;
+        }
+        .start-button:hover { background-color: #4f46e5; }
+        .start-button:disabled { background-color: #475569; cursor: not-allowed; }
+        .game-id-input { background-color: #475569; border: 1px solid #64748b; border-radius: 4px; padding: 8px; color: white; margin-top: 10px; }
+
+        /* --- Game Board --- */
+        .game-board {
+            display: grid; grid-template-rows: 1fr auto 1fr; grid-template-areas: "opponent" "battle" "player";
+            height: calc(100vh - 150px); padding: 8px; gap: 8px;
+        }
+        .player-area { grid-area: player; display: grid; grid-template-columns: 100px 1fr; gap: 8px; }
+        .opponent-area { display: grid; grid-template-columns: 100px 1fr 1fr; gap: 8px; grid-area: opponent; }
+        .side-zones { display: flex; flex-direction: column; gap: 8px; }
+        .zone {
+            background-color: rgba(255, 255, 255, 0.1); border-radius: 8px; border: 2px dashed rgba(255, 255, 255, 0.2);
+            padding: 8px; min-height: 140px; display: flex; flex-wrap: wrap; align-content: flex-start; gap: 8px; transition: background-color 0.3s;
+        }
+        .zone.drag-over { background-color: rgba(134, 239, 172, 0.3); }
+        .deck, .graveyard { height: 140px; }
+        #battle-zone-container { grid-area: battle; display: grid; grid-template-rows: 1fr 1fr; gap: 4px; }
+        #opponent-battle-zone, #player-battle-zone { border-style: solid; min-height: 160px; }
+        #player-mana-zone { position: fixed; bottom: 0; left: 0; right: 0; height: 150px; z-index: 50; background-color: rgba(10, 20, 40, 0.8); border-top: 2px solid #475569; }
+        #player-hand {
+            position: fixed; bottom: 150px; left: 0; right: 0; display: flex; justify-content: center; padding: 16px;
+            background: linear-gradient(to top, rgba(0,0,0,0.7), transparent); z-index: 100; min-height: 0; border: none; background-color: transparent;
+            transition: transform 0.4s ease-in-out;
+        }
+        #player-hand.hidden { transform: translateY(calc(100% + 40px)); }
+        #player-hand .card { margin: 0 -25px; transition: all 0.2s ease-in-out; cursor: grab; }
+        #player-hand:hover .card { margin: 0 5px; }
+        #player-hand .card:hover { transform: translateY(-20px) scale(1.1); z-index: 101; }
+        
+        /* --- Card Styles --- */
+        .card {
+            width: 100px; height: 140px; background-color: #1e293b; color: white; border: 2px solid #475569; border-radius: 6px; font-size: 11px;
+            display: flex; flex-direction: column; padding: 4px; cursor: grab; position: relative; transition: transform 0.2s; background-size: cover; background-position: center;
+        }
+        .card.dragging { opacity: 0.5; }
+        .card.tapped { transform: rotate(90deg); margin: 25px; }
+        .card-header { display: flex; justify-content: space-between; font-weight: bold; text-shadow: 1px 1px 2px black; }
+        .card-name { font-size: 12px; }
+        .card-cost { background-color: #f59e0b; width: 18px; height: 18px; border-radius: 50%; display: flex; justify-content: center; align-items: center; color: black; }
+        .card-type { font-size: 10px; background-color: rgba(71, 85, 105, 0.8); padding: 1px 3px; border-radius: 4px; margin-top: 4px; align-self: flex-start; }
+        .card-power { text-align: right; font-weight: bold; text-shadow: 1px 1px 2px black; }
+        .card-back { background: linear-gradient(45deg, #1e3a8a, #4f46e5); }
+        .card-back::after { content: "DM"; font-size: 24px; font-weight: bold; color: white; display: flex; justify-content: center; align-items: center; width: 100%; height: 100%; }
+        
+        /* --- UI Elements --- */
+        .counter { position: absolute; top: -8px; right: -8px; background-color: #ef4444; color: white; border-radius: 50%; width: 24px; height: 24px; display: flex; justify-content: center; align-items: center; font-size: 14px; font-weight: bold; border: 2px solid white; z-index: 5; }
+        .context-menu { position: absolute; background-color: #2c3e50; border: 1px solid #7f8c8d; border-radius: 5px; padding: 5px 0; z-index: 1000; color: white; }
+        .context-menu ul { list-style: none; padding: 0; margin: 0; }
+        .context-menu li { padding: 8px 15px; cursor: pointer; }
+        .context-menu li:hover { background-color: #34495e; }
+        .modal { position: fixed; inset: 0; background-color: rgba(0,0,0,0.75); z-index: 900; display: flex; justify-content: center; align-items: center; }
+        .modal-content { background-color: #1e293b; padding: 20px; border-radius: 10px; max-height: 90vh; display: flex; flex-direction: column; }
+        #turn-indicator { position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 200; font-weight: bold; font-size: 1.25rem; padding: 8px 16px; border-radius: 8px; transition: all 0.3s; }
+        #turn-indicator.my-turn { background-color: #16a34a; }
+        #turn-indicator.opponent-turn { background-color: #dc2626; }
+
+        /* --- Deck Editor & Manager --- */
+        #deck-editor-modal { width: 90vw; height: 90vh; }
+        #deck-editor-content { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; height: calc(100% - 60px); }
+        .card-creator, .current-deck { background-color: #334155; padding: 10px; border-radius: 5px; }
+        .creator-form { display: flex; flex-direction: column; gap: 10px; }
+        .creator-form input, .creator-form select { background-color: #475569; border: 1px solid #64748b; border-radius: 4px; padding: 8px; color: white; }
+        .creator-form button { background-color: #16a34a; padding: 10px; border-radius: 5px; font-weight: bold; cursor: pointer; }
+        .creator-form button:hover { background-color: #15803d; }
+        .deck-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; height: calc(100% - 80px); }
+        .deck-card-entry { cursor: pointer; padding: 5px; border-radius: 3px; display: flex; justify-content: space-between; }
+        .deck-card-entry:hover { background-color: #475569; }
+        #deck-editor-controls { margin-top: 10px; display: flex; justify-content: flex-end; gap: 10px; }
+        #deck-manager-modal { width: 600px; }
+        #deck-manager-list { display: flex; flex-direction: column; gap: 10px; overflow-y: auto; padding: 5px; max-height: 60vh; }
+        .deck-manager-entry { background-color: #334155; padding: 10px; border-radius: 5px; display: flex; justify-content: space-between; align-items: center; }
+        .deck-manager-entry .deck-name { font-weight: bold; }
+        .deck-manager-controls { display: flex; gap: 5px; }
+
+    </style>
+</head>
+<body>
+    <div id="local-mode-banner" style="display:none; position:fixed; top:0; left:0; right:0; background:#b45309; color:white; padding:6px 12px; z-index:9999; text-align:center; font-weight:bold;">ローカルモード: Firebase に接続できません。ローカルで動作しています。</div>
+    <!-- Start Screen -->
+    <div id="start-screen">
+        <h1 class="text-5xl font-bold mb-4">デュエル・マスターズ シミュレーター</h1>
+        <div id="deck-select-container" class="mb-4">
+            <label for="deck-select" class="mr-2">使用するデッキ:</label>
+            <select id="deck-select" class="game-id-input"></select>
+        </div>
+        <button id="create-game-btn" class="start-button">ゲームを作成</button>
+        <div class="mt-4">
+            <input type="text" id="join-game-input" placeholder="ゲームIDを入力" class="game-id-input">
+            <button id="join-game-btn" class="start-button text-base px-4 py-2 ml-2">ゲームに参加</button>
+        </div>
+        <button id="deck-editor-btn" class="start-button mt-8 text-xl">デッキ管理</button>
+        <div id="game-id-display-container" class="mt-4 flex items-center gap-2" style="display:none;">
+             <input type="text" id="game-id-display" class="game-id-input bg-gray-700 w-64 text-center" readonly placeholder="ゲームIDがここに表示されます">
+             <button id="copy-game-id-btn" class="start-button text-sm px-3 py-1">コピー</button>
+        </div>
+    </div>
+    <!-- Game Container -->
+    <div id="game-container" style="display: none;">
+        <div id="turn-indicator"></div>
+        <div class="game-board">
+             <!-- Opponent Area -->
+            <div class="opponent-area">
+                <div class="side-zones">
+                    <div id="opponent-deck" class="zone deck relative"><div class="counter">0</div></div>
+                    <div id="opponent-graveyard" class="zone graveyard"></div>
+                </div>
+                <div id="opponent-shield-zone" class="zone"></div>
+                <div id="opponent-mana-zone" class="zone"></div>
+            </div>
+            <!-- Battle Zone -->
+            <div id="battle-zone-container">
+                <div id="opponent-battle-zone" class="zone"></div>
+                <div id="player-battle-zone" class="zone"></div>
+            </div>
+            <!-- Player Area -->
+            <div class="player-area">
+                <div class="side-zones">
+                    <div id="player-deck" class="zone deck relative cursor-pointer" title="クリックしてカードを引く"><div class="counter">0</div></div>
+                    <div id="player-graveyard" class="zone graveyard"></div>
+                </div>
+                <div id="player-shield-zone" class="zone"></div>
+            </div>
+        </div>
+        <div id="player-hand" class="zone"></div>
+        <div id="player-mana-zone" class="zone"></div>
+        <div id="controls" class="fixed top-2 left-1/2 -translate-x-1/2 z-50 bg-slate-800 p-2 rounded-lg shadow-lg flex gap-2">
+            <button id="end-turn-btn" class="bg-red-600 hover:bg-red-700 px-3 py-1 rounded">ターン終了</button>
+            <button id="declare-effect-btn" class="bg-blue-500 hover:bg-blue-600 px-3 py-1 rounded">効果宣言</button>
+            <button id="toggle-hand-btn" class="bg-purple-600 hover:bg-purple-700 px-3 py-1 rounded">手札切替</button>
+            <button id="back-to-menu-btn" class="bg-gray-500 hover:bg-gray-600 px-3 py-1 rounded">降参</button>
+        </div>
+        <div id="log-area" class="fixed bottom-[160px] left-2 w-64 h-48 bg-black bg-opacity-50 rounded p-2 overflow-y-auto text-sm pointer-events-none"><div id="log-messages"></div></div>
+    </div>
+
+    <!-- Right-click Menus -->
+    <div id="card-context-menu" class="context-menu" style="display: none;">
+        <ul>
+            <li id="menu-tap">タップ/アンタップ</li>
+            <li id="menu-attack-trigger">攻撃時効果を宣言</li>
+            <li style="border-top: 1px solid #7f8c8d; margin: 5px 0;"></li>
+            <li id="menu-to-hand">手札へ</li>
+            <li id="menu-to-mana">マナゾーンへ</li>
+            <li id="menu-to-shield">シールドへ</li>
+            <li id="menu-to-graveyard">墓地へ (破壊)</li>
+            <li id="menu-to-deck-top">山札の上へ</li>
+            <li id="menu-to-deck-bottom">山札の下へ</li>
+        </ul>
+    </div>
+    <div id="deck-context-menu" class="context-menu" style="display: none;">
+        <ul>
+            <li id="deck-menu-shuffle">シャッフル</li>
+            <li id="deck-menu-view-top">山札の上を見る</li>
+            <li id="deck-menu-reveal-top">山札の上を公開</li>
+        </ul>
+    </div>
+    <div id="opponent-hand-context-menu" class="context-menu" style="display: none;">
+        <ul><li id="menu-handes">ランダムに1枚ハンデス</li></ul>
+    </div>
+    <!-- Invisible DOM node to represent opponent hand zone for rendering logic -->
+    <div id="opponent-hand" class="zone" style="display:none;"></div>
+    
+    <!-- Deck Manager Modal -->
+    <div id="deck-manager-modal" class="modal" style="display: none;">
+        <div class="modal-content" id="deck-manager-content">
+            <h2 class="text-2xl font-bold mb-4">デッキ管理</h2>
+            <div id="deck-manager-list"></div>
+            <div class="mt-4 pt-4 border-t border-slate-600 flex justify-between">
+                <button id="create-new-deck-btn" class="bg-blue-600 hover:bg-blue-700 px-4 py-2 rounded">新規デッキ作成</button>
+                <button id="close-deck-manager-btn" class="bg-gray-600 hover:bg-gray-700 px-4 py-2 rounded">閉じる</button>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Deck Editor Modal -->
+    <div id="deck-editor-modal" class="modal" style="display: none;">
+        <div class="modal-content" id="deck-editor-content-wrapper" style="width: 90vw; height: 90vh;">
+            <div id="deck-editor-content">
+                <div class="card-creator">
+                    <h2 class="text-xl font-bold mb-2">カード作成</h2>
+                    <div class="creator-form">
+                        <input type="text" id="card-name-input" placeholder="カード名">
+                        <select id="card-cost-select"></select>
+                        <select id="card-type-select"><option value="クリーチャー">クリーチャー</option><option value="呪文">呪文</option></select>
+                        <div id="creature-fields"><input type="text" id="card-race-input" placeholder="種族"><input type="number" id="card-power-input" placeholder="パワー"></div>
+                        <button id="add-card-btn">デッキに追加</button>
+                    </div>
+                </div>
+                <div class="current-deck">
+                    <h2 class="text-xl font-bold mb-2">現在のデッキ (<span id="deck-count">0</span>/40)</h2>
+                    <input type="text" id="deck-name-input" placeholder="デッキ名" class="w-full p-2 rounded bg-slate-800 border border-slate-600 mb-2">
+                    <div id="current-deck-list" class="deck-list"></div>
+                </div>
+            </div>
+            <div id="deck-editor-controls">
+                <button id="save-deck-btn" class="bg-green-600 hover:bg-green-700 px-4 py-2 rounded">保存</button>
+                <button id="cancel-deck-btn" class="bg-gray-600 hover:bg-gray-700 px-4 py-2 rounded">キャンセル</button>
+            </div>
+        </div>
+    </div>
+
+
+    <script type="module">
+    // --- Firebase & Game State Setup ---
+    const { initializeApp, getAuth, signInAnonymously, signInWithCustomToken, getFirestore, doc, setDoc, onSnapshot, updateDoc, getDoc, collection, firebaseConfig, initialAuthToken, appId } = window.firebaseServices;
+    // Initialize Firebase if config looks valid. If auth fails due to invalid API key, fall back to local mode.
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth ? getAuth(app) : null;
+    const db = getFirestore ? getFirestore(app) : null;
+
+    // Local-mode fallback when Firebase is unavailable or API key invalid
+    let useLocalMode = false;
+    const localStore = {}; // { [gameId]: { data: {...}, listeners: [fn,...] } }
+    function generateLocalUid(prefix = 'local') { return `${prefix}-${Math.random().toString(36).slice(2,9)}`; }
+
+        let uniqueCardId = Date.now();
+        let savedDecks = [];
+        let tempDeck = [];
+        let currentEditingDeckIndex = null;
+        let localGameState = {};
+        let gameId = null;
+        let playerId = null;
+        let gameUnsubscribe = null;
+        let contextCardInstanceId = null;
+
+        // Simplified UI elements mapping
+        const ui = {
+            startScreen: document.getElementById('start-screen'),
+            gameContainer: document.getElementById('game-container'),
+            deckSelect: document.getElementById('deck-select'),
+            turnIndicator: document.getElementById('turn-indicator'),
+            deckManagerModal: document.getElementById('deck-manager-modal'),
+            deckEditorModal: document.getElementById('deck-editor-modal'),
+            deckManagerList: document.getElementById('deck-manager-list'),
+            currentDeckList: document.getElementById('current-deck-list'),
+            deckCount: document.getElementById('deck-count'),
+            deckNameInput: document.getElementById('deck-name-input'),
+            cardCreator: { name: document.getElementById('card-name-input'), cost: document.getElementById('card-cost-select'), type: document.getElementById('card-type-select'), race: document.getElementById('card-race-input'), power: document.getElementById('card-power-input'), creatureFields: document.getElementById('creature-fields'), addButton: document.getElementById('add-card-btn') }
+        };
+
+        const zones = {
+            player: { deck: document.getElementById('player-deck'), graveyard: document.getElementById('player-graveyard'), shield: document.getElementById('player-shield-zone'), mana: document.getElementById('player-mana-zone'), battle: document.getElementById('player-battle-zone'), hand: document.getElementById('player-hand') },
+            opponent: { deck: document.getElementById('opponent-deck'), graveyard: document.getElementById('opponent-graveyard'), shield: document.getElementById('opponent-shield-zone'), mana: document.getElementById('opponent-mana-zone'), battle: document.getElementById('opponent-battle-zone') }
+        };
+        // Warn if any expected zone element wasn't found in DOM
+        Object.entries(zones).forEach(([owner, zoneMap]) => {
+            Object.entries(zoneMap).forEach(([name, el]) => {
+                if (!el) console.warn(`Zone element missing: ${owner}.${name}`);
+            });
+        });
+        const opponentHandContextMenu = document.getElementById('opponent-hand-context-menu');
+        const cardContextMenu = document.getElementById('card-context-menu');
+
+        // --- Authentication ---
+        async function authenticate() {
+            try {
+                if (!auth) {
+                    // Firebase APIs not available; use local auth
+                    useLocalMode = true;
+                    console.warn('Firebase auth unavailable, switching to local mode');
+                    return;
+                }
+                if (auth.currentUser) return;
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Authentication failed:", error);
+                // If error suggests invalid API key, enable local mode and continue
+                if (error && error.code && error.code.includes('api-key-not-valid')) {
+                    useLocalMode = true;
+                    console.warn('Detected invalid Firebase API key — running in local mode.');
+                    const banner = document.getElementById('local-mode-banner');
+                    if (banner) banner.style.display = 'block';
+                    return;
+                }
+                alert("認証に失敗しました。");
+            }
+        }
+        
+        // --- Deck Management Functions ---
+        function loadAllDecks() {
+            const data = localStorage.getItem('dm_all_decks');
+            savedDecks = data ? JSON.parse(data) : [];
+            if (savedDecks.length === 0) {
+                 const defaultDeck = { name: "スターターデッキ", cards: Array(40).fill({ name: "ブレイズ・クロー", cost: 1, type: "クリーチャー", race: "ドラゴノイド", power: 1000 }) };
+                 savedDecks.push(defaultDeck);
+                 persistAllDecks();
+            }
+        }
+        
+        function persistAllDecks() {
+            localStorage.setItem('dm_all_decks', JSON.stringify(savedDecks));
+        }
+
+        function openDeckManager() {
+            ui.deckManagerModal.style.display = 'flex';
+            ui.deckManagerList.innerHTML = '';
+            if (savedDecks.length === 0) {
+                ui.deckManagerList.innerHTML = '<p class="text-center text-gray-400">保存されたデッキはありません。新規作成してください。</p>';
+            }
+            savedDecks.forEach((deck, index) => {
+                const entry = document.createElement('div');
+                entry.className = 'deck-manager-entry';
+                entry.innerHTML = `
+                    <div class="deck-name">${deck.name} (${deck.cards.length}枚)</div>
+                    <div class="deck-manager-controls">
+                        <button class="bg-yellow-600 hover:bg-yellow-700 px-3 py-1 rounded text-sm" data-index="${index}">編集</button>
+                        <button class="bg-red-600 hover:bg-red-700 px-3 py-1 rounded text-sm" data-index="${index}">削除</button>
+                    </div>
+                `;
+                entry.querySelector('.bg-yellow-600').onclick = () => openDeckEditor(index);
+                entry.querySelector('.bg-red-600').onclick = () => deleteDeck(index);
+                ui.deckManagerList.appendChild(entry);
+            });
+        }
+        
+        function deleteDeck(index) {
+            if (confirm(`「${savedDecks[index].name}」を本当に削除しますか？`)) {
+                savedDecks.splice(index, 1);
+                persistAllDecks();
+                openDeckManager();
+                populateDeckSelector();
+            }
+        }
+        
+        function openDeckEditor(index = null) {
+            ui.deckManagerModal.style.display = 'none';
+            currentEditingDeckIndex = index !== null ? parseInt(index, 10) : null;
+            if (currentEditingDeckIndex !== null) {
+                const deckToEdit = savedDecks[currentEditingDeckIndex];
+                tempDeck = JSON.parse(JSON.stringify(deckToEdit.cards));
+                ui.deckNameInput.value = deckToEdit.name;
+            } else {
+                tempDeck = [];
+                ui.deckNameInput.value = '新しいデッキ';
+            }
+            renderCurrentDeckList();
+            toggleCreatureFields();
+            ui.deckEditorModal.style.display = 'flex';
+        }
+        
+        function saveDeck() {
+            const deckName = ui.deckNameInput.value.trim();
+            if (!deckName) { alert("デッキ名を入力してください。"); return; }
+            if (tempDeck.length !== 40) { if (!confirm(`デッキが40枚ではありません（現在${tempDeck.length}枚）。このまま保存しますか？`)) { return; } }
+            
+            const newDeckData = { name: deckName, cards: tempDeck };
+
+            if (currentEditingDeckIndex !== null) {
+                savedDecks[currentEditingDeckIndex] = newDeckData;
+            } else {
+                if (savedDecks.length >= 20) { alert("デッキは20個までしか保存できません。"); return; }
+                savedDecks.push(newDeckData);
+            }
+            persistAllDecks();
+            populateDeckSelector();
+            alert('デッキを保存しました。');
+            ui.deckEditorModal.style.display = 'none';
+            openDeckManager();
+        }
+
+        function renderCurrentDeckList() {
+            ui.currentDeckList.innerHTML = '';
+            const cardCounts = tempDeck.reduce((acc, card) => {
+                acc[card.name] = (acc[card.name] || { ...card, count: 0 });
+                acc[card.name].count++;
+                return acc;
+            }, {});
+            Object.values(cardCounts).sort((a,b) => a.cost - b.cost).forEach(card => {
+                const entry = document.createElement('div');
+                entry.className = 'deck-card-entry';
+                entry.innerHTML = `<span>[${card.cost}] ${card.name}</span> <span>x${card.count}</span>`;
+                entry.onclick = () => removeCardFromDeck(card.name);
+                ui.currentDeckList.appendChild(entry);
+            });
+            ui.deckCount.textContent = tempDeck.length;
+        }
+
+        function addCardToDeck() {
+            const newCard = { name: ui.cardCreator.name.value.trim(), cost: ui.cardCreator.cost.value, type: ui.cardCreator.type.value, race: ui.cardCreator.race.value.trim() || null, power: ui.cardCreator.power.value ? parseInt(ui.cardCreator.power.value, 10) : null };
+            if (!newCard.name) { alert('カード名を入力してください。'); return; }
+            const count = tempDeck.filter(card => card.name === newCard.name).length;
+            if (count >= 4) { alert('デッキには同じカードは4枚までしか入れられません。'); return; }
+            tempDeck.push(newCard);
+            renderCurrentDeckList();
+        }
+
+        function removeCardFromDeck(cardName) {
+            // Use native findLastIndex when available, otherwise fall back to manual reverse search
+            let index = -1;
+            if (typeof tempDeck.findLastIndex === 'function') {
+                index = tempDeck.findLastIndex(card => card.name === cardName);
+            } else {
+                for (let i = tempDeck.length - 1; i >= 0; i--) {
+                    if (tempDeck[i].name === cardName) { index = i; break; }
+                }
+            }
+            if (index > -1) { tempDeck.splice(index, 1); renderCurrentDeckList(); }
+        }
+
+        function toggleCreatureFields() {
+             ui.cardCreator.creatureFields.style.display = ui.cardCreator.type.value === 'クリーチャー' ? 'flex' : 'none';
+        }
+        
+        function populateCostSelector() {
+            const costSelect = ui.cardCreator.cost;
+            costSelect.innerHTML = '';
+            for (let i = 1; i <= 15; i++) { costSelect.innerHTML += `<option value="${i}">${i}</option>`; }
+            costSelect.innerHTML += `<option value="99">99</option><option value="Infinity">∞</option>`;
+        }
+        
+        async function copyGameIdToClipboard() {
+            const gameIdInput = document.getElementById('game-id-display');
+            const gameId = gameIdInput.value;
+            if (!gameId) return;
+
+            const copyBtn = document.getElementById('copy-game-id-btn');
+            const originalText = copyBtn ? copyBtn.textContent : null;
+
+            // Prefer modern Clipboard API
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                try {
+                    await navigator.clipboard.writeText(gameId);
+                    if (copyBtn) {
+                        copyBtn.textContent = 'コピー完了!';
+                        copyBtn.disabled = true;
+                        setTimeout(() => { if (copyBtn) { copyBtn.textContent = originalText; copyBtn.disabled = false; } }, 2000);
+                    }
+                    return;
+                } catch (err) {
+                    console.error('navigator.clipboard.writeText failed:', err);
+                    // fall through to legacy approach
+                }
+            }
+
+            // Legacy fallback for older browsers / iframes
+            try {
+                gameIdInput.select();
+                gameIdInput.setSelectionRange(0, 99999); // For mobile devices
+                document.execCommand('copy');
+                if (copyBtn) {
+                    copyBtn.textContent = 'コピー完了!';
+                    copyBtn.disabled = true;
+                    setTimeout(() => { if (copyBtn) { copyBtn.textContent = originalText; copyBtn.disabled = false; } }, 2000);
+                }
+            } catch (err) {
+                console.error('Could not copy text: ', err);
+                alert('IDのコピーに失敗しました。');
+            } finally {
+                try { window.getSelection().removeAllRanges(); } catch (e) {/* ignore */}
+            }
+        }
+
+        // --- Initialization ---
+        document.addEventListener('DOMContentLoaded', async () => {
+            await authenticate();
+            loadAllDecks();
+            populateDeckSelector();
+            populateCostSelector();
+            function safeAddListener(id, evt, handler) {
+                const el = document.getElementById(id);
+                if (el) el.addEventListener(evt, handler);
+                else console.warn(`Element not found for listener: ${id}`);
+            }
+
+            safeAddListener('create-game-btn', 'click', createGame);
+            safeAddListener('join-game-btn', 'click', joinGame);
+            safeAddListener('deck-editor-btn', 'click', openDeckManager);
+            safeAddListener('end-turn-btn', 'click', endTurn);
+            safeAddListener('player-deck', 'click', drawCard);
+            safeAddListener('copy-game-id-btn', 'click', copyGameIdToClipboard);
+            
+            // Deck Manager Buttons
+            safeAddListener('create-new-deck-btn', 'click', () => openDeckEditor());
+            safeAddListener('close-deck-manager-btn', 'click', () => { if (ui.deckManagerModal) ui.deckManagerModal.style.display = 'none'; });
+            // Deck Editor Buttons
+            safeAddListener('save-deck-btn', 'click', saveDeck);
+            safeAddListener('cancel-deck-btn', 'click', () => { if (ui.deckEditorModal) ui.deckEditorModal.style.display = 'none'; openDeckManager(); });
+            if (ui.cardCreator.addButton) ui.cardCreator.addButton.addEventListener('click', addCardToDeck);
+            if (ui.cardCreator.type) ui.cardCreator.type.addEventListener('change', toggleCreatureFields);
+            
+            // Other Listeners
+            safeAddListener('menu-handes', 'click', handleHandes);
+            document.querySelectorAll('.zone').forEach(zone => {
+                zone.addEventListener('dragover', onDragOver);
+                zone.addEventListener('drop', onDrop);
+                zone.addEventListener('dragenter', onDragEnter);
+                zone.addEventListener('dragleave', onDragLeave);
+            });
+            document.getElementById('opponent-mana-zone').addEventListener('contextmenu', onOpponentHandContextMenu);
+        });
+
+        function populateDeckSelector() {
+            ui.deckSelect.innerHTML = '';
+            savedDecks.forEach((deck, index) => {
+                const option = document.createElement('option');
+                option.value = index;
+                option.textContent = deck.name;
+                ui.deckSelect.appendChild(option);
+            });
+        }
+
+        // --- Game Networking (Firebase) ---
+        async function createGame() {
+            const selectedDeckIndex = ui.deckSelect.value;
+            if (!savedDecks[selectedDeckIndex]) { alert("使用するデッキを選択してください。"); return; }
+            // If Firebase unavailable, use local mode
+            if (useLocalMode || !db) {
+                // assign local player id
+                const localPlayerUid = (auth && auth.currentUser && auth.currentUser.uid) ? auth.currentUser.uid : generateLocalUid('user');
+                gameId = generateLocalUid('game');
+                playerId = 'player1';
+
+                const player1Deck = savedDecks[selectedDeckIndex].cards.map(c => ({...c, instanceId: uniqueCardId++, tapped: false, imageUrl: null}));
+                const initialState = {
+                    players: { player1: localPlayerUid, player2: null },
+                    decks: { player1: player1Deck, player2: [] },
+                    zones: {
+                        player1: { deck: [], hand: [], shield: [], mana: [], battle: [], graveyard: [] },
+                        player2: { deck: [], hand: [], shield: [], mana: [], battle: [], graveyard: [] }
+                    },
+                    turn: 'player1',
+                    log: [`(local) ゲームが作成されました。`],
+                    status: 'waiting'
+                };
+                localStore[gameId] = { data: initialState, listeners: [] };
+
+                document.getElementById('game-id-display-container').style.display = 'flex';
+                document.getElementById('game-id-display').value = gameId;
+                listenToGameUpdates();
+                return;
+            }
+
+            // Ensure authenticated user exists for Firebase mode
+            if (!auth.currentUser) {
+                await authenticate();
+                if (!auth.currentUser) { alert('認証に失敗しました。再度お試しください。'); return; }
+            }
+
+            const gamesCollectionRef = collection(db, `artifacts/${appId}/public/data/games`);
+            const gameRef = doc(gamesCollectionRef);
+            gameId = gameRef.id;
+            playerId = 'player1';
+            
+            const player1Deck = savedDecks[selectedDeckIndex].cards.map(c => ({...c, instanceId: uniqueCardId++, tapped: false, imageUrl: null}));
+            
+            const initialState = {
+                players: { player1: auth.currentUser.uid, player2: null },
+                decks: { player1: player1Deck, player2: [] },
+                zones: {
+                    player1: { deck: [], hand: [], shield: [], mana: [], battle: [], graveyard: [] },
+                    player2: { deck: [], hand: [], shield: [], mana: [], battle: [], graveyard: [] }
+                },
+                turn: 'player1',
+                log: [`ゲームが作成されました。`],
+                status: 'waiting'
+            };
+            await setDoc(gameRef, initialState);
+            
+            document.getElementById('game-id-display-container').style.display = 'flex';
+            document.getElementById('game-id-display').value = gameId;
+            
+            listenToGameUpdates();
+        }
+
+        async function joinGame() {
+            const joinId = document.getElementById('join-game-input').value.trim();
+            if (!joinId) { alert("ゲームIDを入力してください。"); return; }
+            const selectedDeckIndex = ui.deckSelect.value;
+            if (!savedDecks[selectedDeckIndex]) { alert("使用するデッキを選択してください。"); return; }
+            // Local mode join
+            if (useLocalMode || !db) {
+                if (!localStore[joinId]) { alert('ローカルゲームが見つかりません。正しいIDを入力してください。'); return; }
+                const game = localStore[joinId].data;
+                if (game.players.player2) { alert('既に参加者がいます。'); return; }
+                gameId = joinId;
+                playerId = 'player2';
+                const player2Deck = savedDecks[selectedDeckIndex].cards.map(c => ({...c, instanceId: uniqueCardId++, tapped: false, imageUrl: null}));
+                game.players.player2 = (auth && auth.currentUser && auth.currentUser.uid) ? auth.currentUser.uid : generateLocalUid('user');
+                game.decks.player2 = player2Deck;
+                game.status = 'starting';
+                // notify listeners
+                (localStore[joinId].listeners || []).forEach(fn => fn({ data: () => JSON.parse(JSON.stringify(game)) }));
+                listenToGameUpdates();
+                return;
+            }
+
+            // Ensure authenticated user exists for Firebase mode
+            if (!auth.currentUser) {
+                await authenticate();
+                if (!auth.currentUser) { alert('認証に失敗しました。再度お試しください。'); return; }
+            }
+
+            const gameRef = doc(db, `artifacts/${appId}/public/data/games`, joinId);
+            const gameSnap = await getDoc(gameRef);
+
+            if (gameSnap.exists() && !gameSnap.data().players.player2) {
+                gameId = joinId;
+                playerId = 'player2';
+                const player2Deck = savedDecks[selectedDeckIndex].cards.map(c => ({...c, instanceId: uniqueCardId++, tapped: false, imageUrl: null}));
+                await updateDoc(gameRef, {
+                    'players.player2': auth.currentUser.uid,
+                    'decks.player2': player2Deck,
+                    status: 'starting'
+                });
+                
+                listenToGameUpdates();
+            } else {
+                alert("ゲームが見つからないか、既に参加者でいっぱいです。");
+            }
+        }
+
+        function listenToGameUpdates() {
+            if (gameUnsubscribe) gameUnsubscribe();
+            if (useLocalMode || !db) {
+                // local mode: subscribe to localStore listeners
+                if (!localStore[gameId]) { console.warn('listenToGameUpdates: local game not found', gameId); return; }
+                const cb = (doc) => {
+                    const gameData = doc.data();
+                    if (!gameData) return;
+                    const isStarting = localGameState.status !== 'active' && gameData.status === 'starting' && gameData.players.player2;
+                    localGameState = gameData;
+                    if (isStarting) { if (playerId === 'player1') { setupGame(); } }
+                    else if (gameData.status === 'active') { if (ui.startScreen) ui.startScreen.style.display = 'none'; if (ui.gameContainer) ui.gameContainer.style.display = 'block'; renderAll(); }
+                };
+                localStore[gameId].listeners.push(cb);
+                gameUnsubscribe = () => { const idx = localStore[gameId].listeners.indexOf(cb); if (idx > -1) localStore[gameId].listeners.splice(idx,1); };
+                // initial push
+                cb({ data: () => JSON.parse(JSON.stringify(localStore[gameId].data)) });
+                return;
+            }
+            const gameRef = doc(db, `artifacts/${appId}/public/data/games`, gameId);
+            gameUnsubscribe = onSnapshot(gameRef, (doc) => {
+                const gameData = doc.data();
+                if (!gameData) return;
+
+                const isStarting = localGameState.status !== 'active' && gameData.status === 'starting' && gameData.players.player2;
+                localGameState = gameData;
+
+                if (isStarting) {
+                    if (playerId === 'player1') {
+                         setupGame();
+                    }
+                } else if (gameData.status === 'active') {
+                    ui.startScreen.style.display = 'none';
+                    ui.gameContainer.style.display = 'block';
+                    renderAll();
+                }
+            });
+        }
+        
+        async function updateGameState(newState) {
+             if (!gameId) return;
+             if (useLocalMode || !db) {
+                 if (!localStore[gameId]) { console.warn('updateGameState: local game not found', gameId); return; }
+                 // shallow merge
+                 const target = localStore[gameId].data;
+                 Object.assign(target, newState);
+                 // notify listeners
+                 (localStore[gameId].listeners || []).forEach(fn => fn({ data: () => JSON.parse(JSON.stringify(target)) }));
+                 return;
+             }
+             const gameRef = doc(db, `artifacts/${appId}/public/data/games`, gameId);
+             try {
+                 await updateDoc(gameRef, newState);
+             } catch (err) {
+                 console.error('Failed to update game state:', err, newState);
+             }
+        }
+
+        // --- Game Logic ---
+        function setupGame() {
+            let newState = JSON.parse(JSON.stringify(localGameState));
+            ['player1', 'player2'].forEach(p => {
+                let deck = [...newState.decks[p]];
+                shuffle(deck);
+                for(let i = 0; i < 5; i++) { if(deck.length > 0) newState.zones[p].shield.push(deck.pop()); }
+                for(let i = 0; i < 5; i++) { if(deck.length > 0) newState.zones[p].hand.push(deck.pop()); }
+                newState.zones[p].deck = deck;
+            });
+            updateGameState({ zones: newState.zones, status: 'active' });
+        }
+        
+        async function endTurn() {
+            if (localGameState.turn === playerId) {
+                const nextTurn = playerId === 'player1' ? 'player2' : 'player1';
+                await updateGameState({ turn: nextTurn });
+            }
+        }
+        
+        function drawCard() {
+            if (localGameState.turn !== playerId) return;
+            let zones = JSON.parse(JSON.stringify(localGameState.zones));
+            if (zones[playerId].deck.length > 0) {
+                zones[playerId].hand.push(zones[playerId].deck.pop());
+                updateGameState({ zones: zones });
+            }
+        }
+        
+        function handleHandes() {
+            if (localGameState.turn !== playerId) return;
+            let zones = JSON.parse(JSON.stringify(localGameState.zones));
+            const opponentId = playerId === 'player1' ? 'player2' : 'player1';
+            
+            if (zones[opponentId].hand.length > 0) {
+                const randomIndex = Math.floor(Math.random() * zones[opponentId].hand.length);
+                const discardedCard = zones[opponentId].hand.splice(randomIndex, 1)[0];
+                zones[opponentId].graveyard.push(discardedCard);
+                let log = [...localGameState.log, `${playerId}が${opponentId}の手札から「${discardedCard.name}」を破壊しました。`];
+                updateGameState({ zones: zones, log: log });
+            }
+            hideContextMenus();
+        }
+
+        // --- Rendering ---
+        function renderAll() {
+            if (!localGameState.zones || !playerId) return;
+            const opponentId = playerId === 'player1' ? 'player2' : 'player1';
+
+            renderZone(localGameState.zones[playerId].hand, zones.player.hand, false);
+            renderZone(localGameState.zones[playerId].shield, zones.player.shield, true);
+            renderZone(localGameState.zones[playerId].mana, zones.player.mana, false);
+            renderZone(localGameState.zones[playerId].battle, zones.player.battle, false);
+            renderZone(localGameState.zones[playerId].graveyard, zones.player.graveyard, false);
+            updateCounter(zones.player.deck, localGameState.zones[playerId].deck.length);
+
+            const opponentHandZone = document.getElementById('opponent-hand');
+            if (opponentHandZone) {
+                renderZone(localGameState.zones[opponentId].hand, opponentHandZone, true);
+            }
+            renderZone(localGameState.zones[opponentId].shield, zones.opponent.shield, true);
+            renderZone(localGameState.zones[opponentId].mana, zones.opponent.mana, true);
+            renderZone(localGameState.zones[opponentId].battle, zones.opponent.battle, false);
+            renderZone(localGameState.zones[opponentId].graveyard, zones.opponent.graveyard, false);
+            updateCounter(zones.opponent.deck, localGameState.zones[opponentId].deck.length);
+            
+            const turnIndicator = document.getElementById('turn-indicator');
+            if (localGameState.turn === playerId) {
+                turnIndicator.textContent = "あなたのターン";
+                turnIndicator.className = 'my-turn';
+                document.getElementById('end-turn-btn').disabled = false;
+            } else {
+                turnIndicator.textContent = "相手のターン";
+                turnIndicator.className = 'opponent-turn';
+                document.getElementById('end-turn-btn').disabled = true;
+            }
+        }
+        
+        function renderZone(cardArray, zoneEl, isFaceDown) {
+             if (!zoneEl) return;
+             zoneEl.innerHTML = '';
+             (cardArray || []).forEach(card => {
+                const cardEl = createCardElement(card, isFaceDown);
+                if (card.tapped) cardEl.classList.add('tapped');
+                zoneEl.appendChild(cardEl);
+             });
+        }
+        
+        function createCardElement(cardData, isFaceDown) {
+            const cardEl = document.createElement('div');
+            cardEl.id = `card-${cardData.instanceId}`;
+            cardEl.className = 'card';
+            cardEl.draggable = true;
+
+            if (isFaceDown) {
+                cardEl.classList.add('card-back');
+            } else {
+                 const displayCost = cardData.cost === 'Infinity' ? '∞' : cardData.cost;
+                 cardEl.innerHTML = `<div class="card-header"><span class="card-name">${cardData.name}</span><span class="card-cost">${displayCost}</span></div><div class="card-type">${cardData.race || cardData.type}</div>${cardData.power ? `<div class="card-power">${cardData.power}</div>` : ''}`;
+            }
+            cardEl.addEventListener('dragstart', onDragStart);
+            cardEl.addEventListener('dblclick', toggleTap);
+            cardEl.addEventListener('contextmenu', onCardContextMenu);
+            return cardEl;
+        }
+
+        function updateCounter(zoneEl, count) {
+            if (!zoneEl) return;
+            let counter = zoneEl.querySelector('.counter');
+            if (!counter) {
+                counter = document.createElement('div');
+                counter.className = 'counter';
+                zoneEl.appendChild(counter);
+            }
+            counter.textContent = count;
+        }
+        
+        // --- Drag & Drop ---
+        function onDragStart(event) {
+            if (localGameState.turn !== playerId) {
+                event.preventDefault();
+                return;
+            }
+            const cardEl = event.target.closest('.card');
+            event.dataTransfer.setData('text/plain', cardEl.id);
+            setTimeout(() => cardEl.classList.add('dragging'), 0);
+        }
+
+        function onDragOver(event) { event.preventDefault(); }
+        function onDragEnter(event) { event.target.closest('.zone')?.classList.add('drag-over'); }
+        function onDragLeave(event) { event.target.closest('.zone')?.classList.remove('drag-over'); }
+
+        function onDrop(event) {
+            event.preventDefault();
+            if (localGameState.turn !== playerId) return;
+
+            const targetZoneEl = event.target.closest('.zone');
+            if (!targetZoneEl) return;
+            targetZoneEl.classList.remove('drag-over');
+
+            const cardId = event.dataTransfer.getData('text/plain');
+            document.getElementById(cardId)?.classList.remove('dragging');
+            const cardInstanceId = parseInt(cardId.replace('card-', ''));
+
+            let newZonesState = JSON.parse(JSON.stringify(localGameState.zones));
+
+            let cardData = null, originZoneArray = null;
+            for (const zoneName in newZonesState[playerId]) {
+                const index = newZonesState[playerId][zoneName].findIndex(c => c.instanceId === cardInstanceId);
+                if (index > -1) {
+                    cardData = newZonesState[playerId][zoneName][index];
+                    originZoneArray = newZonesState[playerId][zoneName];
+                    originZoneArray.splice(index, 1);
+                    break;
+                }
+            }
+
+            if (!cardData) return;
+
+            const [targetOwnerPrefix, ...zoneNameParts] = targetZoneEl.id.split('-');
+            const targetZoneName = zoneNameParts.join('-').replace(/-zone/g, '');
+            
+            if (newZonesState[playerId] && newZonesState[playerId][targetZoneName]) {
+                 if (targetZoneName === 'mana' || targetZoneName === 'hand') cardData.tapped = false;
+                 newZonesState[playerId][targetZoneName].push(cardData);
+                 updateGameState({ zones: newZonesState });
+            }
+        }
+        
+        async function toggleTap(event) {
+            if (localGameState.turn !== playerId) return;
+            const cardEl = event.target.closest('.card');
+            if (!cardEl) return;
+            const cardInstanceId = parseInt(cardEl.id.replace('card-', ''));
+
+            let newZonesState = JSON.parse(JSON.stringify(localGameState.zones));
+            let cardData = null;
+             for (const zoneName of ['mana', 'battle']) {
+                const card = newZonesState[playerId][zoneName].find(c => c.instanceId === cardInstanceId);
+                if(card) {
+                    card.tapped = !card.tapped;
+                    cardData = card;
+                    break;
+                }
+            }
+            if (cardData) {
+                await updateGameState({ zones: newZonesState });
+            }
+        }
+
+        // --- Context Menus ---
+        function onOpponentHandContextMenu(event) {
+            event.preventDefault();
+            event.stopPropagation();
+            hideContextMenus();
+            opponentHandContextMenu.style.display = 'block';
+            opponentHandContextMenu.style.left = `${event.pageX}px`;
+            opponentHandContextMenu.style.top = `${event.pageY}px`;
+        }
+        
+        function onCardContextMenu(event) {
+            event.preventDefault();
+            event.stopPropagation();
+            const cardEl = event.target.closest('.card');
+            if (!cardEl) return;
+
+            const cardOwnerEl = cardEl.closest('#player-hand, #player-shield-zone, #player-mana-zone, #player-battle-zone, #player-graveyard');
+            if (!cardOwnerEl) return; // Not my card
+
+            hideContextMenus();
+            contextCardInstanceId = parseInt(cardEl.id.replace('card-', ''));
+            cardContextMenu.style.display = 'block';
+            cardContextMenu.style.left = `${event.pageX}px`;
+            cardContextMenu.style.top = `${event.pageY}px`;
+        }
+
+        function hideContextMenus() {
+            opponentHandContextMenu.style.display = 'none';
+            cardContextMenu.style.display = 'none';
+        }
+        window.addEventListener('click', hideContextMenus);
+
+        function shuffle(array) { for (let i = array.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [array[i], array[j]] = [array[j], array[i]]; } }
+        
+    </script>
+</body>
+</html>
+
